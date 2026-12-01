@@ -338,7 +338,8 @@ class Renderer:
             if data is None:
                 num, cat, cap1, cap2, aqi = "—", "Loading…", "", "", None
             elif data == "offline":
-                num, cat, cap1, cap2, aqi = "—", "Unavailable", "Retrying shortly", "", None
+                num, cat, aqi = "—", "Unavailable", None
+                cap1, cap2 = ("Purifier not reachable" if i == 0 else "No data"), "Retrying automatically"
             else:
                 pm, cap2 = data
                 scale = st.get("scale", "cn")
@@ -398,7 +399,8 @@ class Renderer:
             text(x + w - 12 - 9, fy + 3.5, G_CHEVRON, 9, icon=True, fill=white(0.6))
             hits.append((ox + x, oy + fy - ph / 2, ox + x + w, oy + fy + ph / 2, "mode"))
         else:
-            text(PAD, fy + 4.5, "Connecting to purifier…", 12, 400, white(0.5))
+            msg = "Check power and Wi-Fi" if st["inside"] == "offline" else "Connecting to purifier…"
+            text(PAD, fy + 4.5, msg, 12, 400, white(0.5))
 
         for cx, glyph, tag in [(CARD_W - PAD - 46, G_REFRESH, "refresh"), (CARD_W - PAD - 14, G_CLOSE, "close")]:
             if hov == tag:
@@ -759,7 +761,10 @@ class Widget(tk.Tk):
         make_layered(self._hwnd())
         self._backdrop = self.r.backdrop(self.winfo_x(), self.winfo_y())
         self.redraw()
+        self._front_until = 0.0
+        self.show_in_front()  # opened from the shortcut: show it even if apps cover the desktop
         self._keep_on_desktop()
+        self._watch_show_requests()
         self.refresh_all()
 
     # rendering
@@ -1042,10 +1047,35 @@ class Widget(tk.Tk):
         return ctypes.windll.user32.GetParent(self.winfo_id()) or self.winfo_id()
 
     def _send_to_bottom(self):
+        if time.monotonic() < self._front_until:
+            return
         try:  # bottom of the window stack: on the desktop, behind every app
             ctypes.windll.user32.SetWindowPos(self._hwnd(), 1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10)
         except Exception:
             pass
+
+    def show_in_front(self, seconds=8):
+        """Bring the widget above other windows for a few seconds, then back to the desktop.
+        The widget lives behind every app, so without this a launch looks like nothing happened."""
+        self._front_until = time.monotonic() + seconds
+        log.info("showing in front")
+        try:  # HWND_TOPMOST, then HWND_NOTOPMOST: lands on top without staying pinned there
+            u = ctypes.windll.user32
+            h = wt.HWND(self._hwnd())  # pointer-sized args: a bare -1 would go through as 32 bits
+            u.SetWindowPos(h, wt.HWND(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10)
+            u.SetWindowPos(h, wt.HWND(-2), 0, 0, 0, 0, 0x1 | 0x2 | 0x10)
+        except Exception:
+            pass
+        self.after(seconds * 1000 + 50, self._send_to_bottom)
+
+    def _watch_show_requests(self):
+        """A second launch (shortcut clicked again) signals this event instead of opening a copy."""
+        try:
+            if ctypes.windll.kernel32.WaitForSingleObject(wt.HANDLE(SHOW_EVENT), 0) == 0:
+                self.show_in_front()
+        except Exception:
+            log.exception("show request check failed")
+        self.after(500, self._watch_show_requests)
 
     def _keep_on_desktop(self):
         self._send_to_bottom()
@@ -1077,7 +1107,22 @@ class Widget(tk.Tk):
         self.destroy()
 
 
+def _single_instance():
+    """Return the auto-reset event a running widget watches, or signal it and exit if one runs."""
+    k = ctypes.windll.kernel32
+    k.CreateEventW.restype = wt.HANDLE
+    k.CreateMutexW.restype = wt.HANDLE
+    event = k.CreateEventW(None, False, False, "Local\\AirQualityWidget.Show")
+    k.CreateMutexW(None, True, "Local\\AirQualityWidget.Running")
+    if k.GetLastError() == 183:  # ERROR_ALREADY_EXISTS: bring the running one forward instead
+        k.SetEvent(event)
+        log.info("already running; asked it to come to the front")
+        sys.exit(0)
+    return event
+
+
 if __name__ == "__main__":
+    SHOW_EVENT = _single_instance()
     w = Widget()
     # Tk swallows errors in callbacks; send them to the log instead of nowhere (pythonw has no console).
     w.report_callback_exception = lambda *exc: log.error("callback error", exc_info=exc)

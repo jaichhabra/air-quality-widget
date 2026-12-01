@@ -129,6 +129,7 @@ class XiaomiDriver(Driver):
         super().__init__(cfg)
         from miio import Device
         self.dev = Device(cfg["ip"], cfg["token"], timeout=5)
+        self._searched = 0
 
     def send(self, method, params, tries=3):
         # the purifier's Wi-Fi dozes; the first handshake sometimes times out
@@ -136,8 +137,29 @@ class XiaomiDriver(Driver):
             try:
                 return self.dev.send(method, params)
             except Exception:
-                if i == tries - 1:
+                if i == tries - 1 and not self._rediscover():
                     raise
+        return self.dev.send(method, params)  # moved to a new IP: try it there
+
+    def _rediscover(self):
+        """The router may hand out a new IP; look for the same device id and follow it."""
+        did = self.cfg.get("did")
+        if not did or time.time() - self._searched < 60:
+            return False
+        self._searched = time.time()
+        ip = next((ip for ip, d in scan().items() if d == int(did)), None)
+        if not ip or ip == self.cfg["ip"]:
+            return False
+        from miio import Device
+        self.dev = Device(ip, self.cfg["token"], timeout=5)
+        self.dev.info()  # only trust the new address if our token works there
+        self.cfg["ip"] = ip
+        cfg = load_cfg()
+        for c in cfg["purifiers"]:
+            if c.get("token") == self.cfg["token"]:
+                c["ip"] = ip
+        save_cfg(cfg)
+        return True
 
     def raw(self):
         req = [{"did": k, "siid": s, "piid": p} for k, (s, p) in self.P.items()]
@@ -1119,7 +1141,8 @@ def add_xiaomi():
         print(f"Note: controls are mapped for {XiaomiDriver.SUPPORTED_MODEL}; this model may not respond to all of them.")
 
     name = ask("Name to show on the widget (e.g. Bedroom)", name or f"Purifier {len(cfg['purifiers']) + 1}")
-    cfg["purifiers"].append({"type": "xiaomi", "name": name, "ip": ip, "token": token, "model": model})
+    cfg["purifiers"].append({"type": "xiaomi", "name": name, "ip": ip, "token": token, "model": model,
+                             "did": did or found.get(ip)})
     save_cfg(cfg)
     print(f"\nAdded {name}. The widget picks it up automatically: click the room name to switch.")
 
